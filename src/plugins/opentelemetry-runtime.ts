@@ -217,7 +217,8 @@ type RuntimeMessage = NodeMessageInFlow & {
 	properties?: { headers: Record<string, string> };
 	req?: RuntimeRequest;
 	res?: RuntimeResponse;
-	statusCode?: number;
+	statusCode?: number | string;
+	requestTimeout?: number;
 	responseUrl?: string;
 	topic?: unknown;
 	queue?: unknown;
@@ -243,6 +244,7 @@ type RuntimeRedNodeInstance = {
 	id?: string;
 	name?: string;
 	type?: string;
+	reqTimeout?: number;
 	_flow?: {
 		id?: string;
 		label?: string;
@@ -2374,6 +2376,42 @@ function applyClientResponseAttributes(
 	} catch (_error) {}
 }
 
+function applyHttpRequestTimeoutError(
+	RED: RuntimeApi,
+	span: Span | undefined,
+	parent: { parentSpan: Span },
+	msg: RuntimeMessage,
+	nodeDefinition: RuntimeNodeDef,
+): boolean {
+	if (normalizeNodeType(nodeDefinition.type) !== "http request") {
+		return false;
+	}
+	const errorCode = msg.statusCode;
+	if (errorCode !== "ETIMEDOUT" && errorCode !== "ESOCKETTIMEDOUT") {
+		return false;
+	}
+
+	span?.setAttribute("error.type", errorCode);
+	const requestTimeout =
+		typeof msg.requestTimeout === "number" && msg.requestTimeout > 0
+			? msg.requestTimeout
+			: getRuntimeNode(RED, nodeDefinition.id ?? "")?.reqTimeout;
+	if (typeof requestTimeout === "number" && requestTimeout > 0) {
+		span?.setAttribute("http.request.timeout", requestTimeout);
+	}
+
+	const message =
+		typeof msg.payload === "string" && msg.payload.length > 0
+			? msg.payload
+			: `HTTP request timed out (${errorCode})`;
+	const exception = new Error(message);
+	exception.name = errorCode;
+	span?.recordException(exception);
+	span?.setStatus({ code: SpanStatusCode.ERROR, message });
+	parent.parentSpan.setStatus({ code: SpanStatusCode.ERROR });
+	return true;
+}
+
 function applyErrorToSpan(
 	span: Span | undefined,
 	parent: { parentSpan: Span },
@@ -2574,7 +2612,15 @@ function endSpan(
 		const { parent, span } = spanContext;
 		applyEndFlowName(RED, nodeDefinition, span);
 		applyClientResponseAttributes(span, msg);
-		const hasError = applyErrorToSpan(span, parent, error, msg);
+		const hasTimeoutError = applyHttpRequestTimeoutError(
+			RED,
+			span,
+			parent,
+			msg,
+			nodeDefinition,
+		);
+		const hasError =
+			hasTimeoutError || applyErrorToSpan(span, parent, error, msg);
 		applyLocalEndAttributes(span, msg, nodeDefinition);
 		applyHttpResponseCompletion(
 			msgId,
