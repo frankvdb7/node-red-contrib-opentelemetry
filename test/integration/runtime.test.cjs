@@ -465,8 +465,8 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 				} else if (iteration === 2) {
 					await app.restart();
 					await poll(
-						"runtime ready after restart",
-						async () => (await request(`${app.url}/admin/settings`)).ok,
+						"HTTP flow ready after restart",
+						async () => (await request(`${app.url}/test`)).status === 200,
 					);
 				}
 			}
