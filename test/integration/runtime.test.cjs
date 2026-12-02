@@ -462,6 +462,10 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 						).status,
 						204,
 					);
+					await poll(
+						"HTTP flow ready after redeploy",
+						async () => (await request(`${app.url}/test`)).status === 200,
+					);
 				} else if (iteration === 2) {
 					await app.restart();
 					await poll(
