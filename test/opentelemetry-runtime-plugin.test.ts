@@ -1536,6 +1536,39 @@ test("endSpan ignores an HTTP timeout code inherited by the next HTTP Request no
 	}
 });
 
+test("endSpan records an identical timeout emitted by the current HTTP Request node", async () => {
+	const { runtimePlugin, mockRed: red } = createPluginHarness(true);
+	await runtimePlugin.onSettings({
+		tracesEnabled: false,
+		metricsEnabled: false,
+		logsEnabled: false,
+	});
+	try {
+		const tracer = {
+			startSpan: (name, options) => createFakeSpan(name, options),
+		};
+		const msg = {
+			_msgid: "repeated-http-timeout",
+			statusCode: "ETIMEDOUT",
+			payload: "TimeoutError: ETIMEDOUT : https://example.com",
+		};
+		const node = { id: "second-request", type: "http request", z: "flow" };
+		const span = createSpan(red, tracer, msg, node, {}, false);
+		const recordException = test.mock.method(span, "recordException");
+		const setStatus = test.mock.method(span, "setStatus");
+
+		red.hooks.listeners["onReceive.otel"]({ msg, destination: { node } });
+		red.hooks.listeners["onSend.otel"]([{ msg, source: { node } }]);
+		endSpan(red, msg, null, node);
+
+		assert.equal(span.attributes["error.type"], "ETIMEDOUT");
+		assert.equal(recordException.mock.calls.length, 1);
+		assert.equal(setStatus.mock.calls.at(-1).arguments[0].code, 2);
+	} finally {
+		await runtimePlugin.onClose();
+	}
+});
+
 for (const override of [undefined, 0.5, Infinity, NaN, "invalid", ""]) {
 	test(`endSpan falls back to the runtime HTTP timeout when override is ${String(override)}`, () => {
 		const tracer = {

@@ -15,6 +15,7 @@ const {
 const {
 	httpFlow,
 	httpTimeoutFlow,
+	repeatedHttpTimeoutFlow,
 	outboundFlow,
 	branchingFlow,
 } = require("./flows.cjs");
@@ -44,6 +45,30 @@ async function completedTrace(collector, description) {
 	const spans = forTrace(collector);
 	assert.equal(new Set(spans.map((span) => span.spanId)).size, spans.length);
 	return spans;
+}
+async function delayedEndpoint(t, collector) {
+	const endpoint = await new MockserverContainer("mockserver/mockserver:5.15.0")
+		.withNetwork(collector.network)
+		.withNetworkAliases("downstream")
+		.start();
+	cleanup(t, () => endpoint.stop());
+	const expectation = await request(
+		`${endpoint.getUrl()}/mockserver/expectation`,
+		{
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				httpRequest: { method: "GET", path: "/timeout" },
+				httpResponse: {
+					statusCode: 200,
+					body: "late response",
+					delay: { timeUnit: "SECONDS", value: 2 },
+				},
+			}),
+		},
+	);
+	assert.ok(expectation.ok, await expectation.text());
+	return endpoint;
 }
 
 test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
@@ -167,29 +192,7 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 		{ timeout: 100000 },
 		async (t) => {
 			const collector = await receiver(t);
-			const endpoint = await new MockserverContainer(
-				"mockserver/mockserver:5.15.0",
-			)
-				.withNetwork(collector.network)
-				.withNetworkAliases("downstream")
-				.start();
-			cleanup(t, () => endpoint.stop());
-			const expectation = await request(
-				`${endpoint.getUrl()}/mockserver/expectation`,
-				{
-					method: "PUT",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify({
-						httpRequest: { method: "GET", path: "/timeout" },
-						httpResponse: {
-							statusCode: 200,
-							body: "late response",
-							delay: { timeUnit: "SECONDS", value: 2 },
-						},
-					}),
-				},
-			);
-			assert.ok(expectation.ok, await expectation.text());
+			await delayedEndpoint(t, collector);
 
 			const app = await runtime(
 				t,
@@ -207,11 +210,14 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 			assert.equal(response.status, 200);
 			assert.equal(await response.text(), "caught");
 
-			await poll("timeout request trace", () =>
-				forTrace(collector, id).some(
-					(span) => attributes(span)["node_red.node.id"] === "request",
-				),
-			);
+			await poll("both HTTP Request spans", () => {
+				const requestNodeIds = new Set(
+					forTrace(collector, id)
+						.map((span) => attributes(span)["node_red.node.id"])
+						.filter((nodeId) => nodeId === "request" || nodeId === "request2"),
+				);
+				return requestNodeIds.has("request") && requestNodeIds.has("request2");
+			});
 			const spans = forTrace(collector, id);
 			const timeoutSpan = spans.find(
 				(span) => attributes(span)["node_red.node.id"] === "request",
@@ -222,6 +228,7 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 			assert.ok(timeoutSpan);
 			assert.ok(inheritedSpan);
 			assert.equal(timeoutSpan.status?.code, 2);
+			assert.equal(Number(attributes(timeoutSpan)["http.request.timeout"]), 250);
 			assert.equal(timeoutSpan.status?.message, "HTTP request timed out");
 			assert.ok(
 				["ETIMEDOUT", "ESOCKETTIMEDOUT"].includes(
@@ -250,6 +257,51 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 					false,
 				false,
 			);
+		},
+	);
+	await suite.test(
+		"consecutive identical HTTP Request timeouts both mark their spans as errors",
+		{ timeout: 100000 },
+		async (t) => {
+			const collector = await receiver(t);
+			await delayedEndpoint(t, collector);
+			const app = await runtime(
+				t,
+				builtImage,
+				collector,
+				repeatedHttpTimeoutFlow("http://downstream:1080/timeout"),
+				{ metricsEnabled: false, logsEnabled: false },
+			);
+			const id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+			const response = await request(`${app.url}/test`, {
+				headers: { traceparent: `00-${id}-${parentId}-01` },
+			});
+			assert.equal(response.status, 200);
+			assert.equal(await response.text(), "recovered");
+
+			await poll("both consecutive HTTP Request spans", () => {
+				const requestNodeIds = new Set(
+					forTrace(collector, id)
+						.map((span) => attributes(span)["node_red.node.id"])
+						.filter((nodeId) => nodeId === "request" || nodeId === "request2"),
+				);
+				return requestNodeIds.has("request") && requestNodeIds.has("request2");
+			});
+			const spans = forTrace(collector, id);
+			for (const nodeId of ["request", "request2"]) {
+				const span = spans.find(
+					(entry) => attributes(entry)["node_red.node.id"] === nodeId,
+				);
+				assert.ok(span);
+				assert.equal(span.status?.code, 2);
+				assert.equal(Number(attributes(span)["http.request.timeout"]), 250);
+				assert.ok(
+					["ETIMEDOUT", "ESOCKETTIMEDOUT"].includes(
+						attributes(span)["error.type"],
+					),
+				);
+				assert.ok(span.events?.some((event) => event.name === "exception"));
+			}
 		},
 	);
 	await suite.test(

@@ -237,7 +237,11 @@ type HttpRequestInput = {
 	payload: RuntimeMessage["payload"];
 };
 
-const httpRequestInputs = new WeakMap<RuntimeMessage, Map<string, HttpRequestInput>>();
+const httpRequestInputs = new WeakMap<
+	RuntimeMessage,
+	Map<string, HttpRequestInput>
+>();
+const httpRequestTimeoutOutputs = new WeakMap<RuntimeMessage, Set<string>>();
 
 function captureHttpRequestInput(
 	msg: RuntimeMessage,
@@ -274,6 +278,41 @@ function takeHttpRequestInput(
 		httpRequestInputs.delete(msg);
 	}
 	return input;
+}
+
+function captureHttpRequestTimeoutOutput(
+	msg: RuntimeMessage,
+	nodeDefinition: RuntimeNodeDef | undefined,
+): void {
+	if (
+		!nodeDefinition?.id ||
+		normalizeNodeType(nodeDefinition.type) !== "http request" ||
+		(msg.statusCode !== "ETIMEDOUT" &&
+			msg.statusCode !== "ESOCKETTIMEDOUT")
+	) {
+		return;
+	}
+	let outputs = httpRequestTimeoutOutputs.get(msg);
+	if (!outputs) {
+		outputs = new Set();
+		httpRequestTimeoutOutputs.set(msg, outputs);
+	}
+	outputs.add(nodeDefinition.id);
+}
+
+function takeHttpRequestTimeoutOutput(
+	msg: RuntimeMessage,
+	nodeDefinition: RuntimeNodeDef,
+): boolean {
+	if (!nodeDefinition.id) {
+		return false;
+	}
+	const outputs = httpRequestTimeoutOutputs.get(msg);
+	const hasTimeoutOutput = outputs?.delete(nodeDefinition.id) ?? false;
+	if (outputs?.size === 0) {
+		httpRequestTimeoutOutputs.delete(msg);
+	}
+	return hasTimeoutOutput;
 }
 
 type TextMapCarrier = Record<string, unknown>;
@@ -2431,11 +2470,16 @@ function applyHttpRequestTimeoutError(
 		return false;
 	}
 	const input = takeHttpRequestInput(msg, nodeDefinition);
+	const emittedTimeoutOutput = takeHttpRequestTimeoutOutput(
+		msg,
+		nodeDefinition,
+	);
 	const errorCode = msg.statusCode;
 	if (errorCode !== "ETIMEDOUT" && errorCode !== "ESOCKETTIMEDOUT") {
 		return false;
 	}
 	if (
+		!emittedTimeoutOutput &&
 		input &&
 		input.statusCode === errorCode &&
 		input.payload === msg.payload
@@ -2962,6 +3006,7 @@ function registerRuntimeHooks(RED: RuntimeApi): void {
 		events.forEach((event) => {
 			if (event.source?.node) {
 				captureHttpStartTimeIfNeeded(event.msg, event.source.node);
+				captureHttpRequestTimeoutOutput(event.msg, event.source.node);
 			}
 			logEvent(RED, null, "1.onSend", event);
 			if (sharedState.tracer) {
