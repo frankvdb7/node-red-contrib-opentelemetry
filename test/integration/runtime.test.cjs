@@ -12,7 +12,12 @@ const {
 	attributes,
 	cleanup,
 } = require("./helpers.cjs");
-const { httpFlow, outboundFlow, branchingFlow } = require("./flows.cjs");
+const {
+	httpFlow,
+	httpTimeoutFlow,
+	outboundFlow,
+	branchingFlow,
+} = require("./flows.cjs");
 
 const traceId = "12345678901234567890123456789012";
 const parentId = "1234567890123456";
@@ -155,6 +160,96 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 			assert.equal(attributes(point)["http.request.method"], "GET");
 			assert.equal(Number(attributes(point)["http.response.status_code"]), 200);
 			assert.deepEqual(collector.errors, []);
+		},
+	);
+	await suite.test(
+		"HTTP Request timeout spans are safe in Catch-only chained requests",
+		{ timeout: 100000 },
+		async (t) => {
+			const collector = await receiver(t);
+			const endpoint = await new MockserverContainer(
+				"mockserver/mockserver:5.15.0",
+			)
+				.withNetwork(collector.network)
+				.withNetworkAliases("downstream")
+				.start();
+			cleanup(t, () => endpoint.stop());
+			const expectation = await request(
+				`${endpoint.getUrl()}/mockserver/expectation`,
+				{
+					method: "PUT",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						httpRequest: { method: "GET", path: "/timeout" },
+						httpResponse: {
+							statusCode: 200,
+							body: "late response",
+							delay: { timeUnit: "SECONDS", value: 2 },
+						},
+					}),
+				},
+			);
+			assert.ok(expectation.ok, await expectation.text());
+
+			const app = await runtime(
+				t,
+				builtImage,
+				collector,
+				httpTimeoutFlow(
+					"http://downstream:1080/timeout?token=integration-secret",
+				),
+				{ metricsEnabled: false, logsEnabled: false },
+			);
+			const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+			const response = await request(`${app.url}/test`, {
+				headers: { traceparent: `00-${id}-${parentId}-01` },
+			});
+			assert.equal(response.status, 200);
+			assert.equal(await response.text(), "caught");
+
+			await poll("timeout request trace", () =>
+				forTrace(collector, id).some(
+					(span) => attributes(span)["node_red.node.id"] === "request",
+				),
+			);
+			const spans = forTrace(collector, id);
+			const timeoutSpan = spans.find(
+				(span) => attributes(span)["node_red.node.id"] === "request",
+			);
+			const inheritedSpan = spans.find(
+				(span) => attributes(span)["node_red.node.id"] === "request2",
+			);
+			assert.ok(timeoutSpan);
+			assert.ok(inheritedSpan);
+			assert.equal(timeoutSpan.status?.code, 2);
+			assert.equal(timeoutSpan.status?.message, "HTTP request timed out");
+			assert.ok(
+				["ETIMEDOUT", "ESOCKETTIMEDOUT"].includes(
+					attributes(timeoutSpan)["error.type"],
+				),
+			);
+			const exception = timeoutSpan.events?.find(
+				(event) => event.name === "exception",
+			);
+			assert.ok(exception);
+			assert.equal(
+				attributes(exception)["exception.message"],
+				"HTTP request timed out",
+			);
+			assert.doesNotMatch(
+				JSON.stringify({
+					status: timeoutSpan.status,
+					exception: attributes(exception),
+				}),
+				/integration-secret/,
+			);
+			assert.equal(inheritedSpan.status?.code ?? 0, 0);
+			assert.equal(attributes(inheritedSpan)["error.type"], undefined);
+			assert.equal(
+				inheritedSpan.events?.some((event) => event.name === "exception") ??
+					false,
+				false,
+			);
 		},
 	);
 	await suite.test(

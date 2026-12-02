@@ -218,7 +218,7 @@ type RuntimeMessage = NodeMessageInFlow & {
 	req?: RuntimeRequest;
 	res?: RuntimeResponse;
 	statusCode?: number | string;
-	requestTimeout?: number;
+	requestTimeout?: unknown;
 	responseUrl?: string;
 	topic?: unknown;
 	queue?: unknown;
@@ -231,6 +231,50 @@ type RuntimeMessage = NodeMessageInFlow & {
 	error?: unknown;
 	[key: string]: unknown;
 };
+
+type HttpRequestInput = {
+	statusCode: RuntimeMessage["statusCode"];
+	payload: RuntimeMessage["payload"];
+};
+
+const httpRequestInputs = new WeakMap<RuntimeMessage, Map<string, HttpRequestInput>>();
+
+function captureHttpRequestInput(
+	msg: RuntimeMessage,
+	nodeDefinition: RuntimeNodeDef | undefined,
+): void {
+	if (
+		!nodeDefinition?.id ||
+		normalizeNodeType(nodeDefinition.type) !== "http request"
+	) {
+		return;
+	}
+	let inputs = httpRequestInputs.get(msg);
+	if (!inputs) {
+		inputs = new Map();
+		httpRequestInputs.set(msg, inputs);
+	}
+	inputs.set(nodeDefinition.id, {
+		statusCode: msg.statusCode,
+		payload: msg.payload,
+	});
+}
+
+function takeHttpRequestInput(
+	msg: RuntimeMessage,
+	nodeDefinition: RuntimeNodeDef,
+): HttpRequestInput | undefined {
+	if (!nodeDefinition.id) {
+		return undefined;
+	}
+	const inputs = httpRequestInputs.get(msg);
+	const input = inputs?.get(nodeDefinition.id);
+	inputs?.delete(nodeDefinition.id);
+	if (inputs?.size === 0) {
+		httpRequestInputs.delete(msg);
+	}
+	return input;
+}
 
 type TextMapCarrier = Record<string, unknown>;
 type RuntimeHookEvent = {
@@ -2386,26 +2430,39 @@ function applyHttpRequestTimeoutError(
 	if (normalizeNodeType(nodeDefinition.type) !== "http request") {
 		return false;
 	}
+	const input = takeHttpRequestInput(msg, nodeDefinition);
 	const errorCode = msg.statusCode;
 	if (errorCode !== "ETIMEDOUT" && errorCode !== "ESOCKETTIMEDOUT") {
 		return false;
 	}
+	if (
+		input &&
+		input.statusCode === errorCode &&
+		input.payload === msg.payload
+	) {
+		return false;
+	}
 
 	span?.setAttribute("error.type", errorCode);
+	const parseTimeout = (value: unknown): number | undefined => {
+		if (typeof value !== "number" && typeof value !== "string") {
+			return undefined;
+		}
+		const timeout = Number(value);
+		return Number.isFinite(timeout) && timeout >= 1 ? timeout : undefined;
+	};
 	const requestTimeout =
-		typeof msg.requestTimeout === "number" && msg.requestTimeout > 0
-			? msg.requestTimeout
-			: getRuntimeNode(RED, nodeDefinition.id ?? "")?.reqTimeout;
-	if (typeof requestTimeout === "number" && requestTimeout > 0) {
+		parseTimeout(msg.requestTimeout) ??
+		parseTimeout(
+			getRuntimeNode(RED, nodeDefinition.id ?? "")?.reqTimeout,
+		);
+	if (requestTimeout !== undefined) {
 		span?.setAttribute("http.request.timeout", requestTimeout);
 	}
 
-	const message =
-		typeof msg.payload === "string" && msg.payload.length > 0
-			? msg.payload
-			: `HTTP request timed out (${errorCode})`;
+	const message = "HTTP request timed out";
 	const exception = new Error(message);
-	exception.name = errorCode;
+	exception.name = "TimeoutError";
 	span?.recordException(exception);
 	span?.setStatus({ code: SpanStatusCode.ERROR, message });
 	parent.parentSpan.setStatus({ code: SpanStatusCode.ERROR });
@@ -2961,6 +3018,10 @@ function registerRuntimeHooks(RED: RuntimeApi): void {
 	});
 
 	RED.hooks.add("onReceive.otel", (receiveEvent: RuntimeHookEvent) => {
+		captureHttpRequestInput(
+			receiveEvent.msg,
+			receiveEvent.destination?.node,
+		);
 		if (receiveEvent.destination?.node.type === "split") {
 			receiveEvent.msg.otelRootMsgId = getMsgId(receiveEvent.msg);
 		}
