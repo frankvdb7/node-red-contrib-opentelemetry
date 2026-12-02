@@ -22,6 +22,72 @@ function outboundFlow() {
 		entry.id === "work" ? { ...entry, wires: [["request"]] } : entry,
 	);
 }
+function httpTimeoutFlow(timeoutUrl) {
+	return [
+		tab,
+		node("in", "http in", [["prepare"]], { url: "/test", method: "get" }),
+		node("prepare", "function", [["request"]], {
+			func: "msg.requestTimeout = 250; return msg;",
+			outputs: 1,
+		}),
+		node("request", "http request", [], {
+			method: "GET",
+			ret: "txt",
+			url: timeoutUrl,
+			senderr: true,
+		}),
+		node("catch-request", "catch", [["clear-url"]], {
+			scope: ["request"],
+			uncaught: false,
+		}),
+		node("clear-url", "function", [["request2"]], {
+			func: "delete msg.url; return msg;",
+			outputs: 1,
+		}),
+		node("request2", "http request", [], {
+			method: "GET",
+			ret: "txt",
+			url: "",
+			senderr: true,
+		}),
+		node("catch-request2", "catch", [["recover"]], {
+			scope: ["request2"],
+			uncaught: false,
+		}),
+		node("recover", "function", [["response"]], {
+			func: "msg.statusCode = 200; msg.payload = 'caught'; return msg;",
+			outputs: 1,
+		}),
+		node("response", "http response", [], { statusCode: "", headers: {} }),
+	];
+}
+function repeatedHttpTimeoutFlow(timeoutUrl) {
+	return [
+		tab,
+		node("in", "http in", [["prepare"]], { url: "/test", method: "get" }),
+		node("prepare", "function", [["request"]], {
+			func: "msg.requestTimeout = 250; return msg;",
+			outputs: 1,
+		}),
+		node("request", "http request", [["request2"]], {
+			method: "GET",
+			ret: "txt",
+			url: timeoutUrl,
+			senderr: false,
+		}),
+		node("request2", "http request", [["recover"]], {
+			method: "GET",
+			ret: "txt",
+			url: timeoutUrl,
+			senderr: false,
+		}),
+		node("recover", "function", [["response"]], {
+			func: "msg.statusCode = 200; msg.payload = 'recovered'; return msg;",
+			outputs: 1,
+		}),
+		node("response", "http response", [], { statusCode: "", headers: {} }),
+	];
+}
 function branchingFlow() {
 	return [
 		tab,
@@ -70,4 +136,10 @@ function branchingFlow() {
 		node("response", "http response", [], { statusCode: "200" }),
 	];
 }
-module.exports = { httpFlow, outboundFlow, branchingFlow };
+module.exports = {
+	httpFlow,
+	httpTimeoutFlow,
+	repeatedHttpTimeoutFlow,
+	outboundFlow,
+	branchingFlow,
+};

@@ -12,7 +12,13 @@ const {
 	attributes,
 	cleanup,
 } = require("./helpers.cjs");
-const { httpFlow, outboundFlow, branchingFlow } = require("./flows.cjs");
+const {
+	httpFlow,
+	httpTimeoutFlow,
+	repeatedHttpTimeoutFlow,
+	outboundFlow,
+	branchingFlow,
+} = require("./flows.cjs");
 
 const traceId = "12345678901234567890123456789012";
 const parentId = "1234567890123456";
@@ -39,6 +45,30 @@ async function completedTrace(collector, description) {
 	const spans = forTrace(collector);
 	assert.equal(new Set(spans.map((span) => span.spanId)).size, spans.length);
 	return spans;
+}
+async function delayedEndpoint(t, collector) {
+	const endpoint = await new MockserverContainer("mockserver/mockserver:5.15.0")
+		.withNetwork(collector.network)
+		.withNetworkAliases("downstream")
+		.start();
+	cleanup(t, () => endpoint.stop());
+	const expectation = await request(
+		`${endpoint.getUrl()}/mockserver/expectation`,
+		{
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				httpRequest: { method: "GET", path: "/timeout" },
+				httpResponse: {
+					statusCode: 200,
+					body: "late response",
+					delay: { timeUnit: "SECONDS", value: 2 },
+				},
+			}),
+		},
+	);
+	assert.ok(expectation.ok, await expectation.text());
+	return endpoint;
 }
 
 test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
@@ -155,6 +185,123 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 			assert.equal(attributes(point)["http.request.method"], "GET");
 			assert.equal(Number(attributes(point)["http.response.status_code"]), 200);
 			assert.deepEqual(collector.errors, []);
+		},
+	);
+	await suite.test(
+		"HTTP Request timeout spans are safe in Catch-only chained requests",
+		{ timeout: 100000 },
+		async (t) => {
+			const collector = await receiver(t);
+			await delayedEndpoint(t, collector);
+
+			const app = await runtime(
+				t,
+				builtImage,
+				collector,
+				httpTimeoutFlow(
+					"http://downstream:1080/timeout?token=integration-secret",
+				),
+				{ metricsEnabled: false, logsEnabled: false },
+			);
+			const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+			const response = await request(`${app.url}/test`, {
+				headers: { traceparent: `00-${id}-${parentId}-01` },
+			});
+			assert.equal(response.status, 200);
+			assert.equal(await response.text(), "caught");
+
+			await poll("both HTTP Request spans", () => {
+				const requestNodeIds = new Set(
+					forTrace(collector, id)
+						.map((span) => attributes(span)["node_red.node.id"])
+						.filter((nodeId) => nodeId === "request" || nodeId === "request2"),
+				);
+				return requestNodeIds.has("request") && requestNodeIds.has("request2");
+			});
+			const spans = forTrace(collector, id);
+			const timeoutSpan = spans.find(
+				(span) => attributes(span)["node_red.node.id"] === "request",
+			);
+			const inheritedSpan = spans.find(
+				(span) => attributes(span)["node_red.node.id"] === "request2",
+			);
+			assert.ok(timeoutSpan);
+			assert.ok(inheritedSpan);
+			assert.equal(timeoutSpan.status?.code, 2);
+			assert.equal(Number(attributes(timeoutSpan)["http.request.timeout"]), 250);
+			assert.equal(timeoutSpan.status?.message, "HTTP request timed out");
+			assert.ok(
+				["ETIMEDOUT", "ESOCKETTIMEDOUT"].includes(
+					attributes(timeoutSpan)["error.type"],
+				),
+			);
+			const exception = timeoutSpan.events?.find(
+				(event) => event.name === "exception",
+			);
+			assert.ok(exception);
+			assert.equal(
+				attributes(exception)["exception.message"],
+				"HTTP request timed out",
+			);
+			assert.doesNotMatch(
+				JSON.stringify({
+					status: timeoutSpan.status,
+					exception: attributes(exception),
+				}),
+				/integration-secret/,
+			);
+			assert.equal(inheritedSpan.status?.code ?? 0, 0);
+			assert.equal(attributes(inheritedSpan)["error.type"], undefined);
+			assert.equal(
+				inheritedSpan.events?.some((event) => event.name === "exception") ??
+					false,
+				false,
+			);
+		},
+	);
+	await suite.test(
+		"consecutive identical HTTP Request timeouts both mark their spans as errors",
+		{ timeout: 100000 },
+		async (t) => {
+			const collector = await receiver(t);
+			await delayedEndpoint(t, collector);
+			const app = await runtime(
+				t,
+				builtImage,
+				collector,
+				repeatedHttpTimeoutFlow("http://downstream:1080/timeout"),
+				{ metricsEnabled: false, logsEnabled: false },
+			);
+			const id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+			const response = await request(`${app.url}/test`, {
+				headers: { traceparent: `00-${id}-${parentId}-01` },
+			});
+			assert.equal(response.status, 200);
+			assert.equal(await response.text(), "recovered");
+
+			await poll("both consecutive HTTP Request spans", () => {
+				const requestNodeIds = new Set(
+					forTrace(collector, id)
+						.map((span) => attributes(span)["node_red.node.id"])
+						.filter((nodeId) => nodeId === "request" || nodeId === "request2"),
+				);
+				return requestNodeIds.has("request") && requestNodeIds.has("request2");
+			});
+			const spans = forTrace(collector, id);
+			for (const nodeId of ["request", "request2"]) {
+				const span = spans.find(
+					(entry) => attributes(entry)["node_red.node.id"] === nodeId,
+				);
+				assert.ok(span);
+				assert.equal(span.status?.code, 2);
+				assert.equal(Number(attributes(span)["http.request.timeout"]), 250);
+				assert.ok(
+					["ETIMEDOUT", "ESOCKETTIMEDOUT"].includes(
+						attributes(span)["error.type"],
+					),
+				);
+				assert.ok(span.events?.some((event) => event.name === "exception"));
+			}
 		},
 	);
 	await suite.test(
@@ -315,11 +462,15 @@ test("packed plugin in real Node-RED", { timeout: 600000 }, async (suite) => {
 						).status,
 						204,
 					);
+					await poll(
+						"HTTP flow ready after redeploy",
+						async () => (await request(`${app.url}/test`)).status === 200,
+					);
 				} else if (iteration === 2) {
 					await app.restart();
 					await poll(
-						"runtime ready after restart",
-						async () => (await request(`${app.url}/admin/settings`)).ok,
+						"HTTP flow ready after restart",
+						async () => (await request(`${app.url}/test`)).status === 200,
 					);
 				}
 			}

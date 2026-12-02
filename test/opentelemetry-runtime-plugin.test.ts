@@ -1453,6 +1453,142 @@ test("endSpan should handle http request and response correctly", () => {
 	assert.deepEqual(childSpan.attributes["http.response.status_code"], 200);
 });
 
+for (const errorCode of ["ETIMEDOUT", "ESOCKETTIMEDOUT"]) {
+	test(`endSpan records ${errorCode} as an HTTP request span error`, () => {
+		const tracer = {
+			startSpan: (name, options) => createFakeSpan(name, options),
+		};
+		const msg = {
+			_msgid: `http-request-${errorCode}`,
+			statusCode: errorCode,
+			requestTimeout: 1234,
+			payload: `TimeoutError: ${errorCode} : https://example.com?token=top-secret`,
+		};
+		const node = {
+			id: "http-request-timeout",
+			type: "http request",
+			name: "HTTP Request",
+			z: "flow",
+		};
+		const span = createSpan(mockRed, tracer, msg, node, {}, false);
+		const recordException = test.mock.method(span, "recordException");
+		const setStatus = test.mock.method(span, "setStatus");
+		const parent = getMsgSpans().get(msg._msgid).parentSpan;
+		const parentSetStatus = test.mock.method(parent, "setStatus");
+
+		endSpan(mockRed, msg, null, node);
+
+		assert.equal(span.attributes["error.type"], errorCode);
+		assert.equal(span.attributes["http.request.timeout"], 1234);
+		assert.equal(recordException.mock.calls.length, 1);
+		assert.equal(recordException.mock.calls[0].arguments[0].name, "TimeoutError");
+		assert.equal(
+			recordException.mock.calls[0].arguments[0].message,
+			"HTTP request timed out",
+		);
+		assert.equal(setStatus.mock.calls.at(-1).arguments[0].code, 2);
+		assert.equal(
+			setStatus.mock.calls.at(-1).arguments[0].message,
+			"HTTP request timed out",
+		);
+		assert.doesNotMatch(
+			JSON.stringify([
+				recordException.mock.calls[0].arguments[0],
+				setStatus.mock.calls.at(-1).arguments[0],
+			]),
+			/top-secret/,
+		);
+		assert.equal(parentSetStatus.mock.calls.at(-1).arguments[0].code, 2);
+		assert.equal(span.ended, true);
+	});
+}
+
+test("endSpan ignores an HTTP timeout code inherited by the next HTTP Request node", async () => {
+	const { runtimePlugin, mockRed: red } = createPluginHarness(true);
+	await runtimePlugin.onSettings({
+		tracesEnabled: false,
+		metricsEnabled: false,
+		logsEnabled: false,
+	});
+	try {
+		const tracer = {
+			startSpan: (name, options) => createFakeSpan(name, options),
+		};
+		const msg = {
+			_msgid: "inherited-http-timeout",
+			statusCode: "ETIMEDOUT",
+			payload: "TimeoutError: ETIMEDOUT : https://example.com",
+		};
+		const node = { id: "second-request", type: "http request", z: "flow" };
+		const span = createSpan(red, tracer, msg, node, {}, false);
+		const recordException = test.mock.method(span, "recordException");
+		const setStatus = test.mock.method(span, "setStatus");
+
+		red.hooks.listeners["onReceive.otel"]({ msg, destination: { node } });
+		endSpan(red, msg, null, node);
+
+		assert.equal(span.attributes["error.type"], undefined);
+		assert.equal(recordException.mock.calls.length, 0);
+		assert.equal(setStatus.mock.calls.length, 0);
+		assert.equal(span.ended, true);
+	} finally {
+		await runtimePlugin.onClose();
+	}
+});
+
+test("endSpan records an identical timeout emitted by the current HTTP Request node", async () => {
+	const { runtimePlugin, mockRed: red } = createPluginHarness(true);
+	await runtimePlugin.onSettings({
+		tracesEnabled: false,
+		metricsEnabled: false,
+		logsEnabled: false,
+	});
+	try {
+		const tracer = {
+			startSpan: (name, options) => createFakeSpan(name, options),
+		};
+		const msg = {
+			_msgid: "repeated-http-timeout",
+			statusCode: "ETIMEDOUT",
+			payload: "TimeoutError: ETIMEDOUT : https://example.com",
+		};
+		const node = { id: "second-request", type: "http request", z: "flow" };
+		const span = createSpan(red, tracer, msg, node, {}, false);
+		const recordException = test.mock.method(span, "recordException");
+		const setStatus = test.mock.method(span, "setStatus");
+
+		red.hooks.listeners["onReceive.otel"]({ msg, destination: { node } });
+		red.hooks.listeners["onSend.otel"]([{ msg, source: { node } }]);
+		endSpan(red, msg, null, node);
+
+		assert.equal(span.attributes["error.type"], "ETIMEDOUT");
+		assert.equal(recordException.mock.calls.length, 1);
+		assert.equal(setStatus.mock.calls.at(-1).arguments[0].code, 2);
+	} finally {
+		await runtimePlugin.onClose();
+	}
+});
+
+for (const override of [undefined, 0.5, Infinity, NaN, "invalid", ""]) {
+	test(`endSpan falls back to the runtime HTTP timeout when override is ${String(override)}`, () => {
+		const tracer = {
+			startSpan: (name, options) => createFakeSpan(name, options),
+		};
+		const red = { nodes: { getNode: () => ({ reqTimeout: 2500 }) } };
+		const msg = {
+			_msgid: `http-timeout-fallback-${String(override)}`,
+			statusCode: "ETIMEDOUT",
+			...(override === undefined ? {} : { requestTimeout: override }),
+		};
+		const node = { id: "http-request-timeout-fallback", type: "http request" };
+		const span = createSpan(red, tracer, msg, node, {}, false);
+
+		endSpan(red, msg, null, node);
+
+		assert.equal(span.attributes["http.request.timeout"], 2500);
+	});
+}
+
 test("endSpan resolves flow name from runtime node internals when flow lookup is unavailable", () => {
 	const tracer = {
 		startSpan: (name, options) => createFakeSpan(name, options),
